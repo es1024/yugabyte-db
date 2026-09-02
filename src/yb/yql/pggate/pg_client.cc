@@ -65,7 +65,6 @@
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
-DECLARE_bool(enable_object_lock_fastpath);
 DECLARE_int32(yb_client_admin_operation_timeout_sec);
 DECLARE_uint32(ddl_verification_timeout_multiplier);
 
@@ -751,16 +750,16 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   void Interrupt() {
-    if (session_shared_mem_) {
-      session_shared_mem_->exchange().SignalStop();
+    if (auto* exchange = session_shared_mem_.exchange()) {
+      exchange->SignalStop();
     }
   }
 
   uint64_t SessionID() { return session_id_; }
 
   void PublishOldestReadPointSerialNo(uint64_t serial_no) {
-    if (session_shared_mem_) {
-      session_shared_mem_->SetOldestReadPointSerialNo(serial_no);
+    if (auto* oldest_read_point_serial_no = session_shared_mem_.oldest_read_point_serial_no()) {
+      oldest_read_point_serial_no->store(serial_no, std::memory_order_release);
     }
   }
 
@@ -798,7 +797,7 @@ class PgClient::Impl : public BigDataFetcher {
             auto session_shared_mem = tserver::PgSessionSharedMemoryManager::Make(
                 instance_id, heartbeat_resp_.session_id(), tserver::Create::kFalse);
             if (session_shared_mem.ok()) {
-              session_shared_mem_.emplace(std::move(*session_shared_mem));
+              session_shared_mem_ = std::move(*session_shared_mem);
             } else {
               LOG(DFATAL) << "Failed to create shared memory: " << session_shared_mem.status();
             }
@@ -806,6 +805,7 @@ class PgClient::Impl : public BigDataFetcher {
           create_session_promise_.set_value(heartbeat_resp_.session_id());
         }
       }
+
       if (heartbeat_resp_.has_cluster_config()) {
         const auto& config = heartbeat_resp_.cluster_config();
         std::lock_guard l(cluster_config_.mutex);
@@ -1157,7 +1157,7 @@ class PgClient::Impl : public BigDataFetcher {
   template <class Data, class Method, class... Args>
   ResultFuture<Data> PrepareAndSend(Method method, Args&&... args) {
     auto data = std::make_shared<Data>(std::forward<Args>(args)...);
-    if (session_shared_mem_ && session_shared_mem_->exchange().ReadyToSend()) {
+    if (auto* exchange = session_shared_mem_.exchange(); exchange && exchange->ReadyToSend()) {
       ash::MetadataSerializer metadata(rpc::MetadataSerializationMode::kWriteOnZero);
       constexpr size_t kHeaderSize = sizeof(uint8_t) + sizeof(uint64_t);
       const size_t kMetadataSize = metadata.SerializedSize();
@@ -1165,7 +1165,6 @@ class PgClient::Impl : public BigDataFetcher {
       // consumed the pending span attributes.
       const size_t kTraceContextSize =
           rpc::TraceContextSerializer::SerializedSizeFor(dist_trace::HasActiveContext());
-      auto& exchange = session_shared_mem_->exchange();
       // Sanity check: the exchange must not be reused while a big shared memory response from a
       // previous request has been announced but not yet loaded and released. Otherwise the tserver
       // would observe the in-use segment on this request and reclaim it as abandoned, while we
@@ -1174,7 +1173,7 @@ class PgClient::Impl : public BigDataFetcher {
           << "Reusing shared exchange while a big shared memory response is still pending";
       const size_t obtained_size =
           kHeaderSize + kMetadataSize + kTraceContextSize + data->req.SerializedSize();
-      auto out = exchange.Obtain(obtained_size);
+      auto out = exchange->Obtain(obtained_size);
       if (out) {
         // The request fits, so it goes over shared memory: start its span only now.
         data->StartSharedMemorySpan();
@@ -1198,7 +1197,7 @@ class PgClient::Impl : public BigDataFetcher {
           status = STATUS(InternalError, "Obtained size does not match serialized size");
         }
         if (status.ok()) {
-          status = exchange.SendRequest();
+          status = exchange->SendRequest();
         }
         if (!status.ok()) {
           auto result = MakeExchangeResult(*data, status);
@@ -1206,7 +1205,7 @@ class PgClient::Impl : public BigDataFetcher {
           data->promise.set_value(std::move(result));
           return data->promise.get_future();
         }
-        data->SetupExchange(&exchange, this, rpc_deadline);
+        data->SetupExchange(exchange, this, rpc_deadline);
         return ExchangeFuture<Data>(std::move(data));
       }
     }
@@ -1330,7 +1329,7 @@ class PgClient::Impl : public BigDataFetcher {
   Result<Slice> FetchBigSharedMemory(uint64_t id, size_t size) override {
     if (!big_shared_memory_ || big_shared_memory_->id() != id) {
       big_shared_memory_.emplace(
-          VERIFY_RESULT(BigSharedMemoryDescriptor::Make(session_shared_mem_->instance_id(), id)));
+          VERIFY_RESULT(BigSharedMemoryDescriptor::Make(session_shared_mem_.instance_id(), id)));
     }
     return Slice(
         static_cast<const char*>(big_shared_memory_->data()), size + sizeof(std::atomic<bool>));
@@ -2195,16 +2194,12 @@ class PgClient::Impl : public BigDataFetcher {
 
   std::optional<RobustLentObjectReference<docdb::ObjectLockSharedState>>
   GetObjectLockSharedState() {
-    if (!FLAGS_enable_object_lock_fastpath) {
+    auto* object_lock_state = session_shared_mem_.object_locking_data();
+    if (!object_lock_state) {
       return std::nullopt;
     }
 
-    if (!session_shared_mem_) {
-      LOG(WARNING) << "Not using object locking fastpath: session shared memory not ready";
-      return std::nullopt;
-    }
-
-    auto lock_shared = session_shared_mem_->object_locking_data().get();
+    auto lock_shared = object_lock_state->get();
     if (!lock_shared) {
       LOG(WARNING) << "Not using object locking fastpath: locking shared memory not ready";
       return std::nullopt;
@@ -2230,7 +2225,7 @@ class PgClient::Impl : public BigDataFetcher {
   std::atomic<bool> heartbeat_running_{false};
   rpc::RpcController heartbeat_controller_;
   tserver::PgHeartbeatResponsePB heartbeat_resp_;
-  std::optional<tserver::PgSessionSharedMemoryManager> session_shared_mem_;
+  tserver::PgSessionSharedMemoryManager session_shared_mem_;
   std::promise<Result<uint64_t>> create_session_promise_;
   std::array<int, 2> tablet_server_count_cache_;
   PgTimeout timeouts_;

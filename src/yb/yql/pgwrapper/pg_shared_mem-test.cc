@@ -40,7 +40,7 @@ METRIC_DECLARE_histogram(handler_latency_yb_tserver_PgClientService_Perform);
 METRIC_DECLARE_event_stats(pg_client_exchange_response_size);
 
 DECLARE_bool(enable_load_balancing);
-DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_bool(pg_client_use_shared_exchange);
 DECLARE_bool(TEST_pg_client_crash_on_shared_memory_send);
 DECLARE_bool(TEST_skip_remove_tserver_shared_memory_object);
 DECLARE_int32(ysql_client_read_write_timeout_ms);
@@ -65,7 +65,7 @@ namespace yb::pgwrapper {
 class PgSharedMemTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_exchange) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_extra_timeout_ms) = 0;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) = GetReadWriteTimeout();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_big_shared_memory_segment_session_expiration_time_ms) = 1000;

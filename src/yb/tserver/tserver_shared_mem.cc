@@ -54,8 +54,6 @@ DEFINE_test_flag(bool, pause_shared_exchange_before_post, false,
 DEFINE_test_flag(bool, skip_remove_tserver_shared_memory_object, false,
                  "Skip remove tserver shared memory object in tests.");
 
-DECLARE_bool(pg_client_use_shared_memory);
-
 using namespace std::literals;
 
 namespace yb::tserver {
@@ -240,6 +238,14 @@ class SharedExchangeHeader {
 namespace {
 
 struct PgSessionSharedHeader {
+  enum Feature : uint64_t {
+    kSharedExchange = 1,
+    kObjectLocking = 2,
+    kHistoryRetention = 4,
+  };
+
+  uint64_t enabled_features = 0;
+
   PgSessionObjectLockData object_locking_data;
 
   // Oldest live PG snapshot read-point serial published by the backend (0 = none).
@@ -493,8 +499,8 @@ void SharedExchange::SignalStop() {
 }
 
 SharedExchangeRunnable::SharedExchangeRunnable(
-    SharedExchange& exchange, uint64_t session_id, const SharedExchangeListener& listener)
-    : exchange_(exchange), session_id_(session_id), listener_(listener) {
+    SharedExchange& exchange, uint64_t session_id, SharedExchangeListener listener)
+    : exchange_(exchange), session_id_(session_id), listener_(std::move(listener)) {
 }
 
 Status SharedExchangeRunnable::Start(YBThreadPool& thread_pool) {
@@ -592,23 +598,54 @@ class PgSessionSharedMemoryManager::Impl {
     return session_id_;
   }
 
-  SharedExchange& exchange() {
-    return *exchange_;
+  SharedExchange* exchange() {
+    return PtrIfFeatureEnabled(
+        PgSessionSharedHeader::Feature::kSharedExchange, &exchange_.value());
   }
 
-  PgSessionObjectLockData& object_locking_data() {
-    return header().object_locking_data;
+  Result<std::shared_ptr<SharedExchangeRunnable>> EnableSharedExchange(
+      YBThreadPool& thread_pool, SharedExchangeListener listener) {
+    DCHECK(exchange_);
+    auto exchange_runnable = std::make_shared<SharedExchangeRunnable>(
+        *exchange_, session_id_, std::move(listener));
+    RETURN_NOT_OK(exchange_runnable->Start(thread_pool));
+    EnableFeature(PgSessionSharedHeader::Feature::kSharedExchange);
+    return exchange_runnable;
   }
 
-  void SetOldestReadPointSerialNo(uint64_t serial_no) {
-    header().oldest_read_point_serial_no.store(serial_no, std::memory_order_release);
+
+  PgSessionObjectLockData* object_locking_data() {
+    return PtrIfFeatureEnabled(
+        PgSessionSharedHeader::Feature::kObjectLocking, &header().object_locking_data);
   }
 
-  std::atomic<uint64_t>* OldestReadPointSerialNoPtr() {
-    return &header().oldest_read_point_serial_no;
+  RobustLendGuard<docdb::ObjectLockSharedState> EnableObjectLocking(
+      docdb::ObjectLockSharedState& lock_shared) {
+    EnableFeature(PgSessionSharedHeader::Feature::kObjectLocking);
+    ParentProcessGuard g;
+    return header().object_locking_data.Lend(lock_shared);
+  }
+
+  std::atomic<uint64_t>* oldest_read_point_serial_no() {
+    return PtrIfFeatureEnabled(
+        PgSessionSharedHeader::Feature::kHistoryRetention, &header().oldest_read_point_serial_no);
+  }
+
+  void EnableFeature(PgSessionSharedHeader::Feature feature) {
+    DCHECK(!FeatureEnabled(feature));
+    header().enabled_features |= feature;
   }
 
  private:
+  bool FeatureEnabled(PgSessionSharedHeader::Feature feature) const {
+    return header().enabled_features & feature;
+  }
+
+  template<typename T>
+  T* PtrIfFeatureEnabled(PgSessionSharedHeader::Feature feature, T* ptr) const {
+    return FeatureEnabled(feature) ? ptr : nullptr;
+  }
+
   static Result<InterprocessSharedMemoryObject> MakeSharedMemoryObject(
       bool owner, std::string_view instance_id, uint64_t session_id) {
     auto name = MakeSharedMemoryName(instance_id, session_id);
@@ -658,18 +695,13 @@ PgSessionSharedMemoryManager::~PgSessionSharedMemoryManager() = default;
 PgSessionSharedMemoryManager& PgSessionSharedMemoryManager::operator=(
     PgSessionSharedMemoryManager&&) = default;
 
-void PgSessionSharedMemoryManager::SetOldestReadPointSerialNo(uint64_t serial_no) {
-  impl_->SetOldestReadPointSerialNo(serial_no);
-}
-
-std::atomic<uint64_t>* PgSessionSharedMemoryManager::OldestReadPointSerialNoPtr() {
-  return impl_->OldestReadPointSerialNoPtr();
-}
-
 Result<PgSessionSharedMemoryManager> PgSessionSharedMemoryManager::Make(
     const std::string& instance_id, uint64_t session_id, Create create) {
   auto impl = std::make_unique<Impl>(instance_id, session_id, create);
   RETURN_NOT_OK(impl->Init());
+  if (create) {
+    impl->EnableFeature(PgSessionSharedHeader::Feature::kHistoryRetention);
+  }
   return PgSessionSharedMemoryManager(std::move(impl));
 }
 
@@ -691,12 +723,26 @@ Status PgSessionSharedMemoryManager::Cleanup(const std::string& instance_id) {
   return Status::OK();
 }
 
-SharedExchange& PgSessionSharedMemoryManager::exchange() {
-  return impl_->exchange();
+SharedExchange* PgSessionSharedMemoryManager::exchange() {
+  return impl_ ? impl_->exchange() : nullptr;
 }
 
-PgSessionObjectLockData& PgSessionSharedMemoryManager::object_locking_data() {
-  return impl_->object_locking_data();
+Result<std::shared_ptr<SharedExchangeRunnable>> PgSessionSharedMemoryManager::EnableSharedExchange(
+    YBThreadPool& thread_pool, SharedExchangeListener listener) {
+  return impl_->EnableSharedExchange(thread_pool, std::move(listener));
+}
+
+PgSessionObjectLockData* PgSessionSharedMemoryManager::object_locking_data() {
+  return impl_ ? impl_->object_locking_data() : nullptr;
+}
+
+RobustLendGuard<docdb::ObjectLockSharedState> PgSessionSharedMemoryManager::EnableObjectLocking(
+    docdb::ObjectLockSharedState& lock_shared) {
+  return impl_->EnableObjectLocking(lock_shared);
+}
+
+std::atomic<uint64_t>* PgSessionSharedMemoryManager::oldest_read_point_serial_no() {
+  return impl_ ? impl_->oldest_read_point_serial_no() : nullptr;
 }
 
 const std::string& PgSessionSharedMemoryManager::instance_id() const {

@@ -299,8 +299,12 @@ DEFINE_NON_RUNTIME_bool(ysql_yb_pg_partman_use_native_txn_ddl_and_locks,
     "sets are skipped either way, and without a default partition, inserts past their last "
     "partition fail.");
 
-DEFINE_RUNTIME_bool(pg_client_use_shared_memory, !yb::kIsMac,
-                    "Use shared memory for executing read and write pg client queries");
+DEFINE_NON_RUNTIME_bool(pg_client_use_shared_memory, !yb::kIsMac,
+    "Allow use of shared memory for pg client and tserver communication. "
+    "This is needed to use pg_client_use_shared_exchange and enable_object_lock_fastpath.");
+
+DEFINE_RUNTIME_bool(pg_client_use_shared_exchange, !yb::kIsMac,
+    "Use shared memory for executing read and write pg client queries");
 
 DEFINE_NON_RUNTIME_bool(enable_object_lock_fastpath, !yb::kIsMac,
     "Whether to use shared memory fastpath for shared object locks.");

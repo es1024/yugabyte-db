@@ -1980,7 +1980,7 @@ class PgClientSession::Impl {
       TransactionBuilder&& transaction_builder, std::shared_ptr<PgClientSession> shared_this,
       client::YBClient& client, const PgClientSessionContext& context, uint64_t id, pid_t pid,
       uint64_t lease_epoch, TSLocalLockManagerPtr lock_manager,
-      std::optional<docdb::ObjectLockSharedStateHolder> object_lock_shared_state,
+      std::optional<SharedDataDescriptor> shared_data_descriptor,
       rpc::Scheduler& scheduler)
       : client_(client),
         context_(context),
@@ -1989,12 +1989,16 @@ class PgClientSession::Impl {
         pid_(pid),
         lease_epoch_(lease_epoch),
         ts_lock_manager_(std::move(lock_manager)),
-        object_lock_shared_state_(std::move(object_lock_shared_state)),
+        object_lock_(
+            std::move(shared_data_descriptor).and_then(&SharedDataDescriptor::object_lock)),
         transaction_provider_(
             std::move(transaction_builder), ts_lock_manager_.get(), context_.lock_owner_registry,
-            object_lock_shared_state_ ? object_lock_shared_state_->get() : nullptr),
+            object_lock_ ? object_lock_->shared_state.get() : nullptr),
         big_shared_mem_expiration_task_("big_shared_mem_expiration_task", &scheduler),
-        read_point_history_(PrefixLogger(id_, pid_)) {}
+        read_point_history_(PrefixLogger(id_, pid_)),
+        oldest_read_point_serial_no_(
+            shared_data_descriptor ? shared_data_descriptor->oldest_read_point_serial_no : nullptr)
+        {}
 
   ~Impl() {
     // The session shared memory is unmapped right after the session is destroyed.
@@ -2005,15 +2009,6 @@ class PgClientSession::Impl {
   [[nodiscard]] pid_t pid() const { return pid_; }
 
   PgOid TEST_database_oid() const { return database_oid_.load(std::memory_order_acquire); }
-
-  void SetupSharedData(const PgClientSession::SharedDataDescriptor& descriptor) {
-    if (object_lock_shared_state_) {
-      ParentProcessGuard g;
-      object_lock_lend_guard_.emplace(
-          descriptor.object_lock.Lend(*object_lock_shared_state_->get()));
-    }
-    oldest_read_point_serial_no_ = &descriptor.oldest_read_point_serial_no;
-  }
 
   Status CreateTable(
       const PgCreateTableRequestPB& req, PgCreateTableResponsePB* resp, rpc::RpcContext* context) {
@@ -3493,11 +3488,11 @@ class PgClientSession::Impl {
 
   bool TryAcquireObjectLockInSharedMemory(
       SubTransactionId subtxn_id, const PgAcquireObjectLockRequestMsg& req) {
-    if (FLAGS_enable_object_lock_fastpath && object_lock_shared_state_ && !req.is_session_lock()) {
+    if (object_lock_ && !req.is_session_lock()) {
       if (auto fastpath_lock_type =
           docdb::MakeObjectLockFastpathLockType(TableLockType(req.lock_type()))) {
         ParentProcessGuard g;
-        return (*object_lock_shared_state_)->TServerLock({
+        return object_lock_->shared_state->TServerLock({
             .subtxn_id = subtxn_id,
             .database_oid = req.lock_oid().database_oid(),
             .relation_oid = req.lock_oid().relation_oid(),
@@ -5202,9 +5197,9 @@ class PgClientSession::Impl {
     if (!use_global_release_path) {
       // The shared memory fastpath can only drop all locks of the session, so it must not be used
       // when releasing locks of a single subtxn (ROLLBACK TO SAVEPOINT).
-      if (!subtxn_id && FLAGS_enable_object_lock_fastpath && object_lock_shared_state_) {
+      if (!subtxn_id && object_lock_) {
         ParentProcessGuard g;
-        if ((*object_lock_shared_state_)->TServerUnlockAll()) {
+        if (object_lock_->shared_state->TServerUnlockAll()) {
           return docdb::TxnBlockedTableLockRequests::kFalse;
         }
       }
@@ -5452,7 +5447,7 @@ class PgClientSession::Impl {
   const pid_t pid_;
   const uint64_t lease_epoch_;
   const tserver::TSLocalLockManagerPtr ts_lock_manager_;
-  const std::optional<docdb::ObjectLockSharedStateHolder> object_lock_shared_state_;
+  std::optional<PgClientSession::ObjectLockDescriptor> object_lock_;
   TransactionProvider transaction_provider_;
   std::mutex big_shared_mem_mutex_;
   std::atomic<CoarseTimePoint> last_big_shared_memory_access_;
@@ -5501,8 +5496,6 @@ class PgClientSession::Impl {
   std::atomic<uint64_t>* oldest_read_point_serial_no_ = nullptr;
   // Last SHMEM serial applied into history_retention_pin_read_time_.
   std::atomic<uint64_t> applied_oldest_read_point_serial_no_{0};
-
-  std::optional<RobustLendGuard<docdb::ObjectLockSharedState>> object_lock_lend_guard_;
 };
 
 PgClientSession::PgClientSession(
@@ -5511,11 +5504,11 @@ PgClientSession::PgClientSession(
     std::reference_wrapper<const PgClientSessionContext> context,
     uint64_t id, pid_t pid, uint64_t lease_epoch,
     tserver::TSLocalLockManagerPtr ts_local_lock_manager,
-    std::optional<docdb::ObjectLockSharedStateHolder> object_lock_shared_state)
+    std::optional<SharedDataDescriptor> shared_data_descriptor)
     : impl_(new Impl(
           std::move(transaction_builder), {std::move(shared_this_source), this}, client, context,
           id, pid, lease_epoch, std::move(ts_local_lock_manager),
-          std::move(object_lock_shared_state), scheduler)) {}
+          std::move(shared_data_descriptor), scheduler)) {}
 
 PgClientSession::~PgClientSession() = default;
 
@@ -5529,10 +5522,6 @@ pid_t PgClientSession::pid() const {
 
 PgOid PgClientSession::TEST_database_oid() const {
   return impl_->TEST_database_oid();
-}
-
-void PgClientSession::SetupSharedData(const SharedDataDescriptor& descriptor) {
-  impl_->SetupSharedData(descriptor);
 }
 
 void PgClientSession::Perform(

@@ -233,7 +233,7 @@ class PgSessionExpirationTest : public PgConnTest {
     options->replication_factor = 1;
     PgConnTest::UpdateMiniClusterOptions(options);
     for (const auto& tserver_flag : std::initializer_list<std::string>{
-             "--pg_client_use_shared_memory=true",
+             "--pg_client_use_shared_exchange=true",
              "--max_big_shared_memory_segment_size=1048576",
              Format("--io_thread_pool_size=$0", kIoThreadPoolSize),
              // Should be big enough for other PgClientServiceImpl::Impl::CheckExpiredSessions

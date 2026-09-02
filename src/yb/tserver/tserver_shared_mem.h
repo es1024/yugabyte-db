@@ -286,7 +286,7 @@ class SharedExchangeRunnable :
     public ThreadPoolTask, public std::enable_shared_from_this<SharedExchangeRunnable> {
  public:
   SharedExchangeRunnable(
-      SharedExchange& exchange, uint64_t session_id, const SharedExchangeListener& listener);
+      SharedExchange& exchange, uint64_t session_id, SharedExchangeListener listener);
 
   ~SharedExchangeRunnable();
 
@@ -328,13 +328,18 @@ class PgSessionSharedMemoryManager {
   const std::string& instance_id() const;
   uint64_t session_id() const;
 
-  SharedExchange& exchange();
+  SharedExchange* exchange();
 
-  [[nodiscard]] PgSessionObjectLockData& object_locking_data();
+  Result<std::shared_ptr<SharedExchangeRunnable>> EnableSharedExchange(
+      YBThreadPool& thread_pool, SharedExchangeListener listener);
 
-  void SetOldestReadPointSerialNo(uint64_t serial_no);
+  [[nodiscard]] PgSessionObjectLockData* object_locking_data();
+
+  RobustLendGuard<docdb::ObjectLockSharedState> EnableObjectLocking(
+      docdb::ObjectLockSharedState& lock_shared);
+
   // Returns a pointer into session shared memory; valid for the manager's lifetime.
-  [[nodiscard]] std::atomic<uint64_t>* OldestReadPointSerialNoPtr();
+  [[nodiscard]] std::atomic<uint64_t>* oldest_read_point_serial_no();
 
   static Result<PgSessionSharedMemoryManager> Make(
       const std::string& instance_id, uint64_t session_id, Create create);

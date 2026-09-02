@@ -119,7 +119,7 @@ DECLARE_bool(enable_schema_packing_gc);
 DECLARE_bool(enable_tracing);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(flush_rocksdb_on_shutdown);
-DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_bool(pg_client_use_shared_exchange);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_bool(use_bootstrap_intent_ht_filter);
 DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
@@ -625,7 +625,7 @@ class PgMiniTestTracing : public PgMiniTest, public ::testing::WithParamInterfac
     // Disable probabilistic tracing. Otherwise a sampled trace of an unrelated background RPC
     // (e.g. a slow remote bootstrap) is dumped into the log and counted by the test's log sink.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_sampled_trace_1_in_n) = 0;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = GetParam();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_exchange) = GetParam();
     // Disable auto analyze because it introduces flakiness for query plans and metrics.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     PgMiniTest::SetUp();

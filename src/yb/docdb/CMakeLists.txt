@@ -94,6 +94,7 @@ set(DOCDB_SRCS
         local_waiting_txn_registry.cc
         lock_batch.cc
         object_lock_manager.cc
+        object_lock_shared_state_holder.cc
         object_lock_shared_state_manager.cc
         pgsql_filtering_iterator.cc
         pgsql_operation.cc

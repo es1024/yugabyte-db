@@ -41,7 +41,7 @@ METRIC_DECLARE_histogram(handler_latency_yb_tserver_PgClientService_Perform);
 DECLARE_uint64(ysql_session_max_batch_size);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_wait_queues);
-DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_bool(pg_client_use_shared_exchange);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_string(ysql_pg_conf_csv);
 
@@ -92,8 +92,8 @@ class PgFKeyTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
-    // This test counts number of performed RPC calls, so turn off pg client shared memory.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = false;
+    // This test counts number of performed RPC calls, so turn off SharedExchange.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_exchange) = false;
     // Disable auto analyze in this test suite because it introduce flakiness of metrics.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     AppendPgConfOption(MaxQueryLayerRetriesConf(0));

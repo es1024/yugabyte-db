@@ -236,12 +236,6 @@ ObjectLockOwnerRegistry::ResolveAndGetOwnerInfo(ObjectLockSharedState& state) {
   return impl_->ResolveAndGetOwnerInfo(state);
 }
 
-ObjectLockSharedStateHolder::~ObjectLockSharedStateHolder() {
-  if (manager_) {
-    manager_->ReleaseShared(*state_);
-  }
-}
-
 struct ObjectLockSharedStateManager::MetricInfo {
   using AccumulatorFieldPtr = uint64_t ObjectLockSharedStateManager::*;
   using SharedStateValueFunction = uint64_t (ObjectLockSharedState::*)() const;

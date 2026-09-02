@@ -42,7 +42,7 @@ using namespace std::literals;
 DECLARE_bool(docdb_keep_unmerged_column_tombstones_over_packed_row);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_wait_queues);
-DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_bool(pg_client_use_shared_exchange);
 DECLARE_bool(TEST_fail_in_apply_if_no_metadata);
 DECLARE_bool(TEST_running_test);
 DECLARE_bool(yb_enable_read_committed_isolation);
@@ -290,7 +290,7 @@ class ConfigurableTest : public PgMiniTestBase {
 
   void SetUp() override {
     UpdateFlag(FLAGS_yb_enable_read_committed_isolation, Config.enable_read_committed);
-    UpdateFlag(FLAGS_pg_client_use_shared_memory, Config.client_use_shared_memory);
+    UpdateFlag(FLAGS_pg_client_use_shared_exchange, Config.client_use_shared_memory);
     PgMiniTestBase::SetUp();
   }
 };

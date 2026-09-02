@@ -113,6 +113,7 @@ DEFINE_UNKNOWN_uint64(pg_client_session_expiration_ms, 60000,
                       "Pg client session expiration time in milliseconds.");
 
 DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_bool(pg_client_use_shared_exchange);
 
 DEFINE_RUNTIME_int32(get_locks_status_max_retry_attempts, 5,
                      "Maximum number of retries that will be performed for GetLockStatus "
@@ -181,6 +182,7 @@ DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(enable_object_lock_fastpath);
 
 namespace yb::tserver {
 namespace {
@@ -245,23 +247,18 @@ class LockablePgClientSession {
   template <class... Args>
   explicit LockablePgClientSession(
       CoarseDuration lifetime, SharedThisSource shared_this_source, rpc::Messenger& messenger,
-      Args&&... args)
+      PgSessionSharedMemoryManager shared_mem_manager, Args&&... args)
       : shared_this_{SharedField(shared_this_source, this)},
         messenger_(messenger),
         guard_state_{mutex_, [this](auto arg) { OnBeforeReleasingSessionLock(arg); }},
+        shared_mem_manager_{std::move(shared_mem_manager)},
         session_(std::move(shared_this_source), messenger.scheduler(), std::forward<Args>(args)...),
         lifetime_(lifetime), expiration_(NewExpiration()),
         request_sequencer_{lifetime, PgRequestSequencer::LogPrefix{session_.id()}} {}
 
   Status StartExchange(const std::string& instance_id, YBThreadPool& thread_pool) {
-    shared_mem_manager_ = VERIFY_RESULT(PgSessionSharedMemoryManager::Make(
-        instance_id, id(), Create::kTrue));
-    session_.SetupSharedData({
-        .object_lock = shared_mem_manager_.object_locking_data(),
-        .oldest_read_point_serial_no = *shared_mem_manager_.OldestReadPointSerialNoPtr(),
-    });
-    exchange_runnable_ = std::make_shared<SharedExchangeRunnable>(
-        shared_mem_manager_.exchange(), shared_mem_manager_.session_id(),
+    exchange_runnable_ = VERIFY_RESULT(shared_mem_manager_.EnableSharedExchange(
+        thread_pool,
         [this](size_t size) {
           Touch();
           auto guard = Guard();
@@ -274,12 +271,8 @@ class LockablePgClientSession {
                     return this->RegisterRequestForProcessing(
                         guard, RequestSequenceNumFromPB(request_seq_num), deadline);
                   }));
-        });
-    auto status = exchange_runnable_->Start(thread_pool);
-    if (!status.ok()) {
-      exchange_runnable_.reset();
-    }
-    return status;
+        }));
+    return Status::OK();
   }
 
   void StartShutdown(bool pg_service_shutting_down) {
@@ -499,12 +492,13 @@ class SessionInfo : public ClientSession {
   template <class... Args>
   static auto Make(
       rw_spinlock& txn_assignment_mutex, CoarseDuration lifetime, const TransactionBuilder& builder,
-      rpc::Messenger& messenger, Args&&... args) {
+      rpc::Messenger& messenger, PgSessionSharedMemoryManager shared_mem_manager, Args&&... args) {
     auto session_info = std::make_shared<SessionInfo>(txn_assignment_mutex, PrivateTag{});
     session_info->session_.emplace(
         lifetime,
         session_info,
         messenger,
+        std::move(shared_mem_manager),
         [&builder, txn_assignment = &session_info->txn_assignment_](auto&&... builder_args) {
           return builder(txn_assignment, std::forward<decltype(builder_args)>(builder_args)...);
         },
@@ -874,18 +868,23 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     }
 
     auto session_id = session_registry_.NewSessionId();
+    auto shared_data = MakeSessionSharedDataDescriptor(session_id);
+    const bool shared_memory_enabled = shared_data.descriptor.has_value();
     auto session_info = SessionInfo::Make(
         txns_assignment_mutexes_[session_id % txns_assignment_mutexes_.size()],
-        FLAGS_pg_client_session_expiration_ms * 1ms, transaction_builder_, messenger_, client(),
-        session_context_, session_id, req.pid(), lease_epoch(),
-        tablet_server_.ts_local_lock_manager(), tablet_server_.AllocateObjectLockSharedState());
+        FLAGS_pg_client_session_expiration_ms * 1ms, transaction_builder_, messenger_,
+        std::move(shared_data.manager), client(), session_context_, session_id, req.pid(),
+        lease_epoch(), tablet_server_.ts_local_lock_manager(), std::move(shared_data.descriptor));
     resp->set_session_id(session_id);
+    if (shared_memory_enabled) {
+      resp->set_instance_id(instance_id_);
+    }
     if (const auto v = tablet_server_.cluster_config_version(); req.cluster_config_version() < v) {
       auto &cluster_config_pb = *resp->mutable_cluster_config();
       cluster_config_pb.set_version(v);
       *cluster_config_pb.mutable_replication_info() = tablet_server_.GetClusterReplicationInfo();
     }
-    if (FLAGS_pg_client_use_shared_memory) {
+    if (shared_memory_enabled && FLAGS_pg_client_use_shared_exchange) {
       std::call_once(exchange_thread_pool_once_flag_, [this] {
         exchange_thread_pool_ = std::make_unique<YBThreadPool>(ThreadPoolOptions {
           .name = "shmem_exchange",
@@ -895,9 +894,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
         });
       });
       auto status = session_info->session().StartExchange(instance_id_, *exchange_thread_pool_);
-      if (status.ok()) {
-        resp->set_instance_id(instance_id_);
-      } else {
+      if (!status.ok()) {
         LOG(WARNING) << "Failed to start exchange for " << session_id << ": " << status;
       }
     }
@@ -3157,6 +3154,37 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
         ScheduleCheckObjectIdAllocators();
       },
       std::chrono::seconds(FLAGS_check_pg_object_id_allocators_interval_secs));
+  }
+
+  struct SessionSharedData {
+    PgSessionSharedMemoryManager manager;
+    std::optional<PgClientSession::SharedDataDescriptor> descriptor;
+  };
+
+  SessionSharedData MakeSessionSharedDataDescriptor(
+      uint64_t session_id) {
+    if (!FLAGS_pg_client_use_shared_memory) {
+      return {{}, std::nullopt};
+    }
+    auto shared_mem_manager = PgSessionSharedMemoryManager::Make(
+        instance_id_, session_id, Create::kTrue);
+    if (!shared_mem_manager.ok()) {
+      LOG(WARNING) << "Failed to setup shared memory for " << session_id << ": "
+                   << shared_mem_manager.status();
+      return {{}, std::nullopt};
+    }
+    PgClientSession::SharedDataDescriptor descriptor;
+    descriptor.oldest_read_point_serial_no = shared_mem_manager->oldest_read_point_serial_no();
+    if (FLAGS_enable_object_lock_fastpath) {
+      auto object_lock_shared_state = tablet_server_.AllocateObjectLockSharedState();
+      if (object_lock_shared_state) {
+        auto& shared_state = *object_lock_shared_state->get();
+        descriptor.object_lock.emplace(
+            std::move(*object_lock_shared_state),
+            shared_mem_manager->EnableObjectLocking(shared_state));
+      }
+    }
+    return {std::move(*shared_mem_manager), std::move(descriptor)};
   }
 
   const TabletServerIf& tablet_server_;

@@ -890,7 +890,7 @@ TEST_F(PgLibPqTest, SecondaryIndexInsertSelect) {
 
 class PgLibPqWithSharedMemTest : public PgLibPqTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    options->extra_tserver_flags.emplace_back("--pg_client_use_shared_memory=true");
+    options->extra_tserver_flags.emplace_back("--pg_client_use_shared_exchange=true");
     UpdateMiniClusterFailOnConflict(options);
   }
 };

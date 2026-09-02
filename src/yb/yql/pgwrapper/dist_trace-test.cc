@@ -998,7 +998,7 @@ class DistTraceTest : public LibPqTestBase {
   }
 
  protected:
-  virtual bool UsePgClientSharedMemory() const {
+  virtual bool UsePgClientSharedExchange() const {
     return true;
   }
 
@@ -1009,8 +1009,8 @@ class DistTraceTest : public LibPqTestBase {
     options->extra_tserver_flags.push_back(
         Format("--pg_client_extra_timeout_ms=$0", kPgClientExtraTimeoutMs));
     options->extra_tserver_flags.push_back(
-        Format("--pg_client_use_shared_memory=$0", UsePgClientSharedMemory()));
-    if (UsePgClientSharedMemory()) {
+        Format("--pg_client_use_shared_exchange=$0", UsePgClientSharedExchange()));
+    if (UsePgClientSharedExchange()) {
       // Object locking defaults off in debug builds; the AcquireObjectLock exchange needs it on.
       ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ false);
       ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ false);
@@ -1335,7 +1335,7 @@ class DistTraceDisabledTest : public DistTraceTest {
 
 class DistTraceRpcTest : public DistTraceTest {
  protected:
-  bool UsePgClientSharedMemory() const override {
+  bool UsePgClientSharedExchange() const override {
     return false;
   }
 

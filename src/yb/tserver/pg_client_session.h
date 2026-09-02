@@ -30,7 +30,7 @@
 #include "yb/common/read_hybrid_time.h"
 #include "yb/common/transaction.h"
 
-#include "yb/docdb/object_lock_shared_fwd.h"
+#include "yb/docdb/object_lock_shared_state_holder.h"
 
 #include "yb/gutil/ref_counted.h"
 
@@ -154,13 +154,23 @@ class PgClientSession final {
   using TransactionBuilder = std::function<client::YBTransactionPtr(
       IsDDL, TransactionFullLocality, CoarseTimePoint, client::ForceCreateTransaction)>;
 
+  struct ObjectLockDescriptor {
+    docdb::ObjectLockSharedStateHolder shared_state;
+    RobustLendGuard<docdb::ObjectLockSharedState> lend_guard;
+  };
+
+  struct SharedDataDescriptor {
+    std::atomic<uint64_t>* oldest_read_point_serial_no;
+    std::optional<ObjectLockDescriptor> object_lock;
+  };
+
   PgClientSession(
       SharedThisSource shared_this_source, rpc::Scheduler& scheduler,
       TransactionBuilder&& transaction_builder, client::YBClient& client,
       std::reference_wrapper<const PgClientSessionContext> context,
       uint64_t id, pid_t pid, uint64_t lease_epoch,
       tserver::TSLocalLockManagerPtr ts_local_lock_manager,
-      std::optional<docdb::ObjectLockSharedStateHolder> object_lock_shared_state);
+      std::optional<SharedDataDescriptor> shared_data_descriptor);
   ~PgClientSession();
 
   uint64_t id() const;
@@ -168,13 +178,6 @@ class PgClientSession final {
 
   // The database recorded for the session's backend; kInvalidOid if none yet.
   PgOid TEST_database_oid() const;
-
-  struct SharedDataDescriptor {
-    PgSessionObjectLockData& object_lock;
-    std::atomic<uint64_t>& oldest_read_point_serial_no;
-  };
-
-  void SetupSharedData(const SharedDataDescriptor& descriptor);
 
   void Perform(
       LWPgPerformRequestPB& req, LWPgPerformResponsePB& resp, rpc::RpcContext&& context,

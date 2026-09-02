@@ -14,8 +14,7 @@ public class TestPgPushdownEfficiency extends BasePgSQLTestWithRpcMetric {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    flagMap.put("enable_object_lock_fastpath", "false");
-    flagMap.put("pg_client_use_shared_memory", "false");
+    flagMap.put("pg_client_use_shared_exchange", "false");
     // The test is designed to test the pushdown efficiency of the query. It counts the number of
     // RPCs that are sent to the tablet servers. Enabling table locks causes us to use more RPCs.
     // So let's just disble the table locks here. The functionality tested here does not require

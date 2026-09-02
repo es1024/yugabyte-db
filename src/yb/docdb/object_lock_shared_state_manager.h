@@ -25,6 +25,7 @@
 #include "yb/docdb/lock_util.h"
 #include "yb/docdb/object_lock_data.h"
 #include "yb/docdb/object_lock_shared_fwd.h"
+#include "yb/docdb/object_lock_shared_state_holder.h"
 #include "yb/docdb/object_lock_shared_state.h"
 
 #include "yb/gutil/macros.h"
@@ -105,26 +106,6 @@ class ObjectLockOwnerRegistry {
 
  private:
   std::unique_ptr<Impl> impl_;
-};
-
-class [[nodiscard]] ObjectLockSharedStateHolder {
- public:
-  ObjectLockSharedStateHolder(ObjectLockSharedStateManager& manager, ObjectLockSharedState& state)
-      : manager_{&manager}, state_{&state} {}
-
-  ObjectLockSharedStateHolder(ObjectLockSharedStateHolder&& other)
-      : manager_{std::exchange(other.manager_, nullptr)},
-        state_{std::exchange(other.state_, nullptr)} {}
-
-  ~ObjectLockSharedStateHolder();
-
-  [[nodiscard]] constexpr ObjectLockSharedState* get() const { return state_; }
-  constexpr ObjectLockSharedState* operator->() const { return state_; }
-  constexpr ObjectLockSharedState& operator*() const { return *state_; }
-
- private:
-  ObjectLockSharedStateManager* manager_;
-  ObjectLockSharedState* state_;
 };
 
 class ObjectLockSharedStateManager {
