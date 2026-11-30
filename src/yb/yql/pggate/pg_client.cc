@@ -237,7 +237,7 @@ class BigSharedMemoryDescriptor {
   uint64_t id() const { return id_; }
   void* data() const { return region_.get_address(); }
 
-  static Result<BigSharedMemoryDescriptor> Make(const std::string& instance_id, uint64_t id) {
+  static Result<BigSharedMemoryDescriptor> Make(std::string_view instance_id, uint64_t id) {
     auto object = VERIFY_RESULT(InterprocessSharedMemoryObject::Open(
         tserver::MakeSharedMemoryBigSegmentName(instance_id, id)));
     return BigSharedMemoryDescriptor(id, std::move(object), VERIFY_RESULT(object.Map()));
@@ -794,12 +794,10 @@ class PgClient::Impl : public BigDataFetcher {
         } else {
           auto instance_id = heartbeat_resp_.instance_id();
           if (!instance_id.empty()) {
-            auto session_shared_mem = tserver::PgSessionSharedMemoryManager::Make(
+            auto status = session_shared_mem_.Init(
                 instance_id, heartbeat_resp_.session_id(), tserver::Create::kFalse);
-            if (session_shared_mem.ok()) {
-              session_shared_mem_ = std::move(*session_shared_mem);
-            } else {
-              LOG(DFATAL) << "Failed to create shared memory: " << session_shared_mem.status();
+            if (!status.ok()) {
+              LOG(DFATAL) << "Failed to create shared memory: " << status;
             }
           }
           create_session_promise_.set_value(heartbeat_resp_.session_id());

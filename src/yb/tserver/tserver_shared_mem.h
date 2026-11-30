@@ -325,8 +325,9 @@ class PgSessionSharedMemoryManager {
 
   PgSessionSharedMemoryManager& operator=(PgSessionSharedMemoryManager&&);
 
-  const std::string& instance_id() const;
-  uint64_t session_id() const;
+  Status Init(std::string_view instance_id, uint64_t session_id, Create create);
+
+  std::string_view instance_id() const;
 
   SharedExchange* exchange();
 
@@ -340,9 +341,6 @@ class PgSessionSharedMemoryManager {
 
   // Returns a pointer into session shared memory; valid for the manager's lifetime.
   [[nodiscard]] std::atomic<uint64_t>* oldest_read_point_serial_no();
-
-  static Result<PgSessionSharedMemoryManager> Make(
-      const std::string& instance_id, uint64_t session_id, Create create);
 
   static Status Cleanup(const std::string& instance_id);
 
@@ -360,6 +358,6 @@ constexpr size_t kBigSharedMemoryIdShift = 40;
 constexpr size_t kBigSharedMemoryMaxId =
     (1ULL << (kBigSharedMemoryMarkShift - kBigSharedMemoryIdShift)) - 1;
 
-std::string MakeSharedMemoryBigSegmentName(const std::string& instance_id, uint64_t id);
+std::string MakeSharedMemoryBigSegmentName(std::string_view instance_id, uint64_t id);
 
 }  // namespace yb::tserver

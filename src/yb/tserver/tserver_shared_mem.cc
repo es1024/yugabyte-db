@@ -590,12 +590,8 @@ class PgSessionSharedMemoryManager::Impl {
     shared_memory_object_.DestroyAndRemove();
   }
 
-  const std::string& instance_id() const {
+  std::string_view instance_id() const {
     return instance_id_;
-  }
-
-  uint64_t session_id() const {
-    return session_id_;
   }
 
   SharedExchange* exchange() {
@@ -695,14 +691,15 @@ PgSessionSharedMemoryManager::~PgSessionSharedMemoryManager() = default;
 PgSessionSharedMemoryManager& PgSessionSharedMemoryManager::operator=(
     PgSessionSharedMemoryManager&&) = default;
 
-Result<PgSessionSharedMemoryManager> PgSessionSharedMemoryManager::Make(
-    const std::string& instance_id, uint64_t session_id, Create create) {
+Status PgSessionSharedMemoryManager::Init(
+    std::string_view instance_id, uint64_t session_id, Create create) {
   auto impl = std::make_unique<Impl>(instance_id, session_id, create);
   RETURN_NOT_OK(impl->Init());
   if (create) {
     impl->EnableFeature(PgSessionSharedHeader::Feature::kHistoryRetention);
   }
-  return PgSessionSharedMemoryManager(std::move(impl));
+  impl_ = std::move(impl);
+  return Status::OK();
 }
 
 Status PgSessionSharedMemoryManager::Cleanup(const std::string& instance_id) {
@@ -729,7 +726,7 @@ SharedExchange* PgSessionSharedMemoryManager::exchange() {
 
 Result<std::shared_ptr<SharedExchangeRunnable>> PgSessionSharedMemoryManager::EnableSharedExchange(
     YBThreadPool& thread_pool, SharedExchangeListener listener) {
-  return impl_->EnableSharedExchange(thread_pool, std::move(listener));
+  return DCHECK_NOTNULL(impl_)->EnableSharedExchange(thread_pool, std::move(listener));
 }
 
 PgSessionObjectLockData* PgSessionSharedMemoryManager::object_locking_data() {
@@ -738,19 +735,15 @@ PgSessionObjectLockData* PgSessionSharedMemoryManager::object_locking_data() {
 
 RobustLendGuard<docdb::ObjectLockSharedState> PgSessionSharedMemoryManager::EnableObjectLocking(
     docdb::ObjectLockSharedState& lock_shared) {
-  return impl_->EnableObjectLocking(lock_shared);
+  return DCHECK_NOTNULL(impl_)->EnableObjectLocking(lock_shared);
 }
 
 std::atomic<uint64_t>* PgSessionSharedMemoryManager::oldest_read_point_serial_no() {
   return impl_ ? impl_->oldest_read_point_serial_no() : nullptr;
 }
 
-const std::string& PgSessionSharedMemoryManager::instance_id() const {
-  return impl_->instance_id();
-}
-
-uint64_t PgSessionSharedMemoryManager::session_id() const {
-  return impl_->session_id();
+std::string_view PgSessionSharedMemoryManager::instance_id() const {
+  return impl_ ? impl_->instance_id() : std::string_view{};
 }
 
 bool TServerSharedData::HasCronLease() const {
@@ -764,7 +757,7 @@ bool TServerSharedData::CanCronStartJobs() const {
   return cron_can_start_jobs_.load() && HasCronLease();
 }
 
-std::string MakeSharedMemoryBigSegmentName(const std::string& instance_id, uint64_t id) {
+std::string MakeSharedMemoryBigSegmentName(std::string_view instance_id, uint64_t id) {
   return MakeSharedMemoryPrefix(instance_id) + "_big_" + std::to_string(id);
 }
 

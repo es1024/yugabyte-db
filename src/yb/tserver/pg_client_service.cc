@@ -3166,25 +3166,23 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     if (!FLAGS_pg_client_use_shared_memory) {
       return {{}, std::nullopt};
     }
-    auto shared_mem_manager = PgSessionSharedMemoryManager::Make(
-        instance_id_, session_id, Create::kTrue);
-    if (!shared_mem_manager.ok()) {
-      LOG(WARNING) << "Failed to setup shared memory for " << session_id << ": "
-                   << shared_mem_manager.status();
+    PgSessionSharedMemoryManager shared_mem_manager;
+    if (auto s = shared_mem_manager.Init(instance_id_, session_id, Create::kTrue); !s.ok()) {
+      LOG(WARNING) << "Failed to setup shared memory for " << session_id << ": " << s;
       return {{}, std::nullopt};
     }
     PgClientSession::SharedDataDescriptor descriptor;
-    descriptor.oldest_read_point_serial_no = shared_mem_manager->oldest_read_point_serial_no();
+    descriptor.oldest_read_point_serial_no = shared_mem_manager.oldest_read_point_serial_no();
     if (FLAGS_enable_object_lock_fastpath) {
       auto object_lock_shared_state = tablet_server_.AllocateObjectLockSharedState();
       if (object_lock_shared_state) {
         auto& shared_state = *object_lock_shared_state->get();
         descriptor.object_lock.emplace(
             std::move(*object_lock_shared_state),
-            shared_mem_manager->EnableObjectLocking(shared_state));
+            shared_mem_manager.EnableObjectLocking(shared_state));
       }
     }
-    return {std::move(*shared_mem_manager), std::move(descriptor)};
+    return {std::move(shared_mem_manager), std::move(descriptor)};
   }
 
   const TabletServerIf& tablet_server_;
