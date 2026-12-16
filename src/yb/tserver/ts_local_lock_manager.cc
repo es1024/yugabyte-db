@@ -34,6 +34,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/dist_trace.h"
+#include "yb/util/interval_set.h"
 #include "yb/util/monotime.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/shared_lock.h"
@@ -72,6 +73,63 @@ namespace yb::tserver {
 YB_STRONGLY_TYPED_BOOL(WaitForBootstrap);
 
 namespace {
+
+class DeadLockOwners {
+ public:
+  void AddTransaction(TransactionId txn_id, HybridTime expiry) {
+    AddSubtransactions(
+        txn_id, std::numeric_limits<SubTransactionId>::min(),
+        std::numeric_limits<SubTransactionId>::max(), expiry);
+  }
+
+  void AddSubtransactions(
+      TransactionId txn_id, SubTransactionId start_subtxn_id, SubTransactionId end_subtxn_id,
+      HybridTime expiry) {
+    auto itr = dead_txns_.find(txn_id);
+    if (itr != dead_txns_.end()) {
+      dead_txns_.modify(itr, [=](auto& txn) {
+        txn.dead_subtxns.Add(start_subtxn_id, end_subtxn_id);
+        txn.expiry = expiry;
+      });
+    } else {
+      auto itr = dead_txns_.emplace(txn_id, expiry).first;
+      itr->dead_subtxns.Add(start_subtxn_id, end_subtxn_id);
+    }
+  }
+
+  void ProcessExpired(HybridTime now) {
+    auto& index = dead_txns_.get<ExpiryTag>();
+    auto itr = index.begin();
+    while (itr != index.end() && itr->expiry <= now) {
+      ++itr;
+    }
+    index.erase(index.begin(), itr);
+  }
+
+  bool IsLockOwnerDead(const ObjectLockOwner& owner) {
+    auto itr = dead_txns_.find(owner.txn_id);
+    return itr != dead_txns_.end() && itr->dead_subtxns.Contains(owner.subtxn_id);
+  }
+
+ private:
+  struct TransactionState {
+    TransactionId txn_id;
+    HybridTime expiry;
+    mutable IntervalSet<SubTransactionId> dead_subtxns;
+  };
+  struct ExpiryTag;
+  boost::multi_index_container<TransactionState,
+      boost::multi_index::indexed_by<
+          boost::multi_index::hashed_unique<
+              boost::multi_index::member<TransactionState, TransactionId, &TransactionState::txn_id>
+          >,
+          boost::multi_index::ordered_non_unique<
+              boost::multi_index::tag<ExpiryTag>,
+              boost::multi_index::member<TransactionState, HybridTime, &TransactionState::expiry>
+          >
+      >
+  > dead_txns_;
+};
 
 void ReleaseWithRetriesGlobalNow(
     yb::client::YBClient& client, std::weak_ptr<TSLocalLockManager> lock_manager_weak,
@@ -447,6 +505,12 @@ class TSLocalLockManager::Impl {
           FullyDecodeTransactionId(req.background_transaction_id()));
     }
     docdb::ObjectLockOwner object_lock_owner(txn, req.subtxn_id());
+    if (dead_lock_owners_.IsLockOwnerDead(object_lock_owner)) {
+      LOG(INFO) << object_lock_owner.ToString() << " lock acquire for dead owner dropped: "
+                << req.ShortDebugString();
+      callback(Status::OK());
+      return Status::OK();
+    }
     VLOG(3) << object_lock_owner.ToString() << " Acquiring lock : " << req.ShortDebugString();
     if (wait) {
       RETURN_NOT_OK(WaitUntilBootstrapped(deadline));
@@ -850,6 +914,7 @@ class TSLocalLockManager::Impl {
   bool complete_shutdown_started_ GUARDED_BY(mutex_) {false};
   rpc::Poller poller_;
   std::shared_ptr<ObjectLockTracker> lock_tracker_;
+  DeadLockOwners dead_lock_owners_;
 };
 
 TSLocalLockManager::TSLocalLockManager(
