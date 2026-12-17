@@ -90,6 +90,7 @@ DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
 DECLARE_bool(TEST_pause_session_lock_before_release);
 DECLARE_bool(TEST_pause_session_lock_after_release);
+DECLARE_uint64(TEST_delay_before_release_object_locks_response_ms);
 
 METRIC_DECLARE_counter(object_locking_lock_acquires);
 METRIC_DECLARE_counter(object_locking_lock_releases);
@@ -1039,11 +1040,9 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, CleanupReadOnlyLocksOnExpiredSessions)
 }
 
 #ifndef NDEBUG
-// A release of all of a txn's locks is applied at the tservers before the master's own lock
-// manager. An acquire of the same txn that is queued at the master must not be granted in that
-// window and fanned out to tservers that already applied the release, which would leave the lock
-// there until the acquire's deadline (#38442). An acquire for the txn that reaches the master after
-// the release must be rejected too.
+// The master releases a txn's locks on the tservers before its own. A queued acquire of the txn
+// can get the master's lock in between and fan out; the tservers must reject it (#38442). A late
+// acquire sent to the master must be rejected too.
 TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakLocks) {
   auto conn_a = ASSERT_RESULT(Connect());
   ASSERT_OK(conn_a.Execute("CREATE TABLE other_table (id INT PRIMARY KEY)"));
@@ -1060,27 +1059,18 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakL
 
   TestThreadHolder thread_holder;
   thread_holder.AddThreadFunctor([&conn_b] {
-    // Queued at the master behind conn_a's lock. Fails once the backend is terminated.
+    // Waits at the master behind conn_a's lock. Fails when the backend is terminated.
     ASSERT_NOK(conn_b.Execute("LOCK TABLE test_table IN ACCESS EXCLUSIVE MODE"));
   });
   ASSERT_OK(WaitFor(
       [this] { return NumWaitingLocksOnMaster() > 0; }, 10s * kTimeMultiplier,
       "Wait for the acquire to be queued at the master"));
 
-  // Without the fix, txn_b's release reaches the tservers and then pauses here, before the master
-  // releases locally. With the fix, the release is deferred while the acquire is in flight.
-  std::atomic<bool> release_deferred{false};
+  // Pause txn_b's release after the tservers apply it, before the master does.
   std::atomic<bool> release_paused{false};
   std::atomic<bool> resume_release{false};
   std::atomic<bool> conn_a_committed{false};
   auto* sync_point = SyncPoint::GetInstance();
-  sync_point->SetCallBack(
-      "ObjectLockInfoManager::Impl::UnlockObject:DeferredForInFlightAcquires",
-      [&](void* arg) {
-        if (*static_cast<TransactionId*>(arg) == txn_b) {
-          release_deferred = true;
-        }
-      });
   sync_point->SetCallBack(
       "UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs:BeforeLocalRelease",
       [&](void* arg) {
@@ -1101,28 +1091,23 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakL
 
   ExpireSessionWithPid(pid_b);
   ASSERT_OK(WaitFor(
-      [&] { return release_deferred || release_paused; }, kSessionTimeout * 2,
+      [&] { return release_paused.load(); }, kSessionTimeout * 2,
       "Wait for the release of the terminated session's txn"));
   thread_holder.JoinAll();
 
-  // Logged once the queued acquire is rejected, or (without the fix) once its fanout completes.
-  const auto prev_vlog_level = google::SetVLOGLevel("object_lock_info_manager", 1);
-  auto restore_vlog = ScopeExit([prev_vlog_level] {
-    google::SetVLOGLevel("object_lock_info_manager", prev_vlog_level);
-  });
-  auto acquire_done = RegexWaiterLogSink(
-      Format(".*Finished an in-flight acquire of txn $0.*", txn_b));
-  // Frees the lock that txn_b's queued acquire waits for at the master.
+  // The tserver logs this when it rejects the queued acquire.
+  auto acquire_rejected = RegexWaiterLogSink(
+      Format(".*Locks of .*$0.* were already released.*", txn_b));
+  // Unblocks txn_b's queued acquire at the master.
   conn_a_committed = true;
   ASSERT_OK(conn_a.Execute("COMMIT"));
-  ASSERT_OK(acquire_done.WaitFor(10s * kTimeMultiplier));
+  ASSERT_OK(acquire_rejected.WaitFor(10s * kTimeMultiplier));
   resume_release = true;
 
-  // The deferred release is relaunched by the master's cleanup poll.
   ASSERT_OK(WaitToReleaseAllLocks(30s * kTimeMultiplier));
   ASSERT_TRUE(ts_lock_manager_->TEST_GetLockStateMapForTxn(txn_b).empty());
 
-  // An acquire for txn_b that reaches the master after the release is rejected.
+  // A late acquire for txn_b is rejected.
   auto* tserver = cluster_->mini_tablet_server(0)->server();
   auto lease_info = ASSERT_RESULT(tserver->GetYSQLLeaseInfo());
   auto client = ASSERT_RESULT(cluster_->CreateClient());
@@ -1149,10 +1134,10 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakL
   client->AcquireObjectLocksGlobalAsync(
       req, sync.AsStdStatusCallback(), deadline, [] { return Status::OK(); });
   auto status = sync.Wait();
-  LOG(INFO) << "Late acquire status: " << status;
   ASSERT_NOK(status);
   ASSERT_STR_CONTAINS(status.ToString(), "were already released");
   ASSERT_EQ(NumGrantedLocksOnMaster(), 0);
+  ASSERT_TRUE(ts_lock_manager_->TEST_GetLockStateMapForTxn(txn_b).empty());
 }
 #endif
 
@@ -1244,6 +1229,42 @@ TEST_F(PgObjectLocksTestRF1, ExclusiveLocksRemovedAfterDocDBSchemaChange) {
   }, 5s * kTimeMultiplier, "Timed out waiting for num waiting locks == 1"));
   DEBUG_ONLY_TEST_SYNC_POINT("ExclusiveLocksRemovedAfterDocDBSchemaChange");
   ASSERT_OK(status_future.get());
+}
+
+// A release-all deferred to the DDL verifier keeps its max_acquire_deadline_ht.
+TEST_F(PgObjectLocksTestRF1, DeferredReleaseKeepsMaxAcquireDeadline) {
+  CreateTestTable();
+  // Don't wait for the verifier on commit, so that the release reaches it first.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_allow_wait_for_alter_table_to_finish) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_make_global_lock_release_async) = true;
+
+  std::atomic<bool> released_with_deadline{false};
+  auto* sync_point = SyncPoint::GetInstance();
+  // The verifier finishes only after the release is deferred.
+  sync_point->LoadDependency({
+      {"CatalogManager::DeferObjectLockReleaseToDdlVerifier:ReleaseAll",
+       "CatalogManager::YsqlDdlTxnCompleteCallback:Start"}});
+  // Other releases, such as CREATE TABLE's, may carry no deadline.
+  sync_point->SetCallBack("DoReleaseObjectLocksIfNecessary", [&](void* arg) {
+    if (*static_cast<HybridTime*>(arg)) {
+      released_with_deadline = true;
+    }
+  });
+  sync_point->ClearTrace();
+  sync_point->EnableProcessing();
+  auto se = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+    sync_point->LoadDependency({});
+  });
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("ALTER TABLE test ADD COLUMN v1 INT"));
+  ASSERT_OK(WaitFor(
+      [&] { return released_with_deadline.load(); }, 30s * kTimeMultiplier,
+      "Wait for the verifier to release the locks with the deadline"));
 }
 #endif
 
@@ -4618,6 +4639,42 @@ TEST_F(PgObjectLocksTestRF1, TestRedundantLockIsServedLocallyInYsql) {
   ASSERT_OK(conn.Execute("INSERT INTO pk VALUES(3000, 0)"));
   ASSERT_EQ(num_initial_locks, NumGrantedLocks());
   ASSERT_OK(conn.Execute("COMMIT"));
+}
+
+TEST_F(PgObjectLocksTestRF1, TestSubtxnReacquireExclusiveInProgressRelease) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE test(k INT)"));
+  ASSERT_OK(conn.Execute("BEGIN; INSERT INTO test VALUES(0); ROLLBACK;"));
+
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"ObjectLockInfoManager::RecordReleaseOutcome:Done",
+        "TestSubtxnReacquireExclusiveInProgressRelease"}});
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("SAVEPOINT save"));
+  ASSERT_OK(conn.Execute("LOCK TABLE test IN EXCLUSIVE MODE"));
+  SyncPoint::GetInstance()->ClearTrace();
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // #37812 needs LOCK TABLE to run before the master handles the release response. A sync point
+  // would hang if the release is synchronous, so delay the response instead.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_release_object_locks_response_ms) = 4000;
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT save"));
+  ASSERT_OK(conn.Execute("LOCK TABLE test IN EXCLUSIVE MODE"));
+  TEST_SYNC_POINT("TestSubtxnReacquireExclusiveInProgressRelease");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_release_object_locks_response_ms) = 0;
+
+  std::stringstream ts_locks_ss;
+  ts_lock_manager_->DumpLocksToHtml(ts_locks_ss);
+  std::string ts_locks = ts_locks_ss.str();
+
+  std::stringstream master_locks_ss;
+  master_lock_manager_->DumpLocksToHtml(master_locks_ss);
+  std::string master_locks = master_locks_ss.str();
+
+  LOG(INFO) << "TServer locks:\n" << ts_locks;
+  LOG(INFO) << "Master locks:\n" << master_locks;
+  ASSERT_EQ(ts_locks, master_locks);
+  ASSERT_OK(conn.Execute("ROLLBACK"));
 }
 
 // Forces a full relcache preload on every new connection.

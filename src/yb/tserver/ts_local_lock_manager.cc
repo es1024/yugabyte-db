@@ -15,10 +15,16 @@
 
 #include "yb/tserver/ts_local_lock_manager.h"
 
+#include <boost/multi_index/hashed_index.hpp>
+#include <boost/multi_index/member.hpp>
+#include <boost/multi_index/ordered_index.hpp>
+#include <boost/multi_index_container.hpp>
+
 #include "yb/client/client.h"
 
 #include "yb/docdb/docdb.h"
 #include "yb/docdb/docdb_fwd.h"
+#include "yb/docdb/lock_util.h"
 #include "yb/docdb/object_lock_manager.h"
 #include "yb/docdb/object_lock_shared_state_manager.h"
 
@@ -74,27 +80,24 @@ YB_STRONGLY_TYPED_BOOL(WaitForBootstrap);
 
 namespace {
 
-class DeadLockOwners {
+class ReleasedLockOwners {
  public:
-  void AddTransaction(TransactionId txn_id, HybridTime expiry) {
-    AddSubtransactions(
-        txn_id, std::numeric_limits<SubTransactionId>::min(),
-        std::numeric_limits<SubTransactionId>::max(), expiry);
-  }
-
-  void AddSubtransactions(
-      TransactionId txn_id, SubTransactionId start_subtxn_id, SubTransactionId end_subtxn_id,
-      HybridTime expiry) {
-    auto itr = dead_txns_.find(txn_id);
-    if (itr != dead_txns_.end()) {
-      dead_txns_.modify(itr, [=](auto& txn) {
-        txn.dead_subtxns.Add(start_subtxn_id, end_subtxn_id);
-        txn.expiry = expiry;
-      });
-    } else {
-      auto itr = dead_txns_.emplace(txn_id, expiry).first;
-      itr->dead_subtxns.Add(start_subtxn_id, end_subtxn_id);
+  void Add(const docdb::ObjectLockOwner& owner, HybridTime expiry) {
+    DCHECK(expiry);
+    auto itr = dead_txns_.find(owner.txn_id);
+    if (itr == dead_txns_.end()) {
+      itr = dead_txns_.emplace(owner.txn_id, expiry, {}).first;
     }
+    dead_txns_.modify(itr, [&owner, expiry](auto& txn) {
+      if (owner.subtxn_id) {
+        txn.dead_subtxns.Add(owner.subtxn_id);
+      } else {
+        txn.dead_subtxns.Add(
+            std::numeric_limits<SubTransactionId>::min(),
+            std::numeric_limits<SubTransactionId>::max());
+      }
+      txn.expiry.MakeAtLeast(expiry);
+    });
   }
 
   void ProcessExpired(HybridTime now) {
@@ -106,7 +109,7 @@ class DeadLockOwners {
     index.erase(index.begin(), itr);
   }
 
-  bool IsLockOwnerDead(const ObjectLockOwner& owner) {
+  bool IsReleased(const docdb::ObjectLockOwner& owner) const {
     auto itr = dead_txns_.find(owner.txn_id);
     return itr != dead_txns_.end() && itr->dead_subtxns.Contains(owner.subtxn_id);
   }
@@ -115,7 +118,7 @@ class DeadLockOwners {
   struct TransactionState {
     TransactionId txn_id;
     HybridTime expiry;
-    mutable IntervalSet<SubTransactionId> dead_subtxns;
+    IntervalSet<SubTransactionId> dead_subtxns;
   };
   struct ExpiryTag;
   boost::multi_index_container<TransactionState,
@@ -505,12 +508,6 @@ class TSLocalLockManager::Impl {
           FullyDecodeTransactionId(req.background_transaction_id()));
     }
     docdb::ObjectLockOwner object_lock_owner(txn, req.subtxn_id());
-    if (dead_lock_owners_.IsLockOwnerDead(object_lock_owner)) {
-      LOG(INFO) << object_lock_owner.ToString() << " lock acquire for dead owner dropped: "
-                << req.ShortDebugString();
-      callback(Status::OK());
-      return Status::OK();
-    }
     VLOG(3) << object_lock_owner.ToString() << " Acquiring lock : " << req.ShortDebugString();
     if (wait) {
       RETURN_NOT_OK(WaitUntilBootstrapped(deadline));
@@ -528,6 +525,20 @@ class TSLocalLockManager::Impl {
     RETURN_NOT_OK(CheckRequestorLeaseEpoch(req.session_host_uuid(), req.lease_epoch()));
 
     auto keys_to_lock = VERIFY_RESULT(DetermineObjectsToLock(req.object_locks()));
+    const bool read_only = std::ranges::all_of(
+        keys_to_lock.lock_batch,
+        [](const auto& entry) { return docdb::IntentTypeReadOnly(entry.intent_types); });
+    bool released = false;
+    if (!read_only) {
+      std::lock_guard l(mutex_);
+      released = released_lock_owners_.IsReleased(object_lock_owner);
+    }
+    if (released) {
+      auto status = STATUS_FORMAT(
+          Expired, "Locks of $0 were already released, rejecting acquire", object_lock_owner);
+      LOG(INFO) << status;
+      return status;
+    }
 
     DVLOG_WITH_FUNC(4) << "Dumping before acquire : " << DumpLocksToHtml();
     // Track all locks as waiting
@@ -661,6 +672,12 @@ class TSLocalLockManager::Impl {
       return docdb::TxnBlockedTableLockRequests(false);
     }
     docdb::ObjectLockOwner object_lock_owner(txn, req.subtxn_id());
+    if (req.has_max_acquire_deadline_ht()) {
+      if (HybridTime expiry = req.max_acquire_deadline_ht()) {
+        std::lock_guard l(mutex_);
+        released_lock_owners_.Add(object_lock_owner, expiry);
+      }
+    }
     auto was_a_blocker = object_lock_manager_.Unlock(object_lock_owner);
     lock_tracker_->UntrackAllLocks(txn, req.subtxn_id());
     return was_a_blocker;
@@ -698,6 +715,8 @@ class TSLocalLockManager::Impl {
 
   void Poll() {
     object_lock_manager_.Poll();
+    std::lock_guard l(mutex_);
+    released_lock_owners_.ProcessExpired(clock_->Now());
   }
 
   void Start(docdb::LocalWaitingTxnRegistry* waiting_txn_registry) {
@@ -914,7 +933,7 @@ class TSLocalLockManager::Impl {
   bool complete_shutdown_started_ GUARDED_BY(mutex_) {false};
   rpc::Poller poller_;
   std::shared_ptr<ObjectLockTracker> lock_tracker_;
-  DeadLockOwners dead_lock_owners_;
+  ReleasedLockOwners released_lock_owners_ GUARDED_BY(mutex_);
 };
 
 TSLocalLockManager::TSLocalLockManager(
@@ -1032,21 +1051,20 @@ void TSLocalLockManager::TrackDeadlineForGlobalAcquire(
   impl_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, apply_after_ht);
 }
 
-HybridTime DeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline) {
+HybridTime ObjectLockAcquireDeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline) {
   if (deadline == CoarseTimePoint::max()) {
     return HybridTime::kMax;
   }
   return now.AddMicroseconds(ToMicroseconds(deadline - CoarseMonoClock::Now()));
 }
 
-std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineHtForTxn(
-    const TransactionId& txn_id) {
-  auto deadline = impl_->MaxDeadlineForTxn(txn_id, std::nullopt /* subtxn_id */);
-  // Unset for no deadline, so that the master uses its fallback.
+std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineHt(
+    TransactionId txn_id, std::optional<SubTransactionId> subtxn_id) {
+  auto deadline = impl_->MaxDeadlineForTxn(txn_id, subtxn_id);
   if (!deadline || *deadline == CoarseTimePoint::max()) {
     return std::nullopt;
   }
-  return DeadlineToHybridTime(clock()->Now(), *deadline);
+  return ObjectLockAcquireDeadlineToHybridTime(clock()->Now(), *deadline);
 }
 
 void TSLocalLockManager::ScheduleReleaseForLostMessages(
@@ -1073,9 +1091,8 @@ void ReleaseWithRetriesGlobal(
     return;
   }
 
-  // Read before ScheduleReleaseForLostMessages, which drops the tracked deadlines of a release-all.
-  if (!subtxn_id && release_req->object_locks().empty()) {
-    if (auto max_deadline_ht = ptr->MaxAcquireDeadlineHtForTxn(txn_id)) {
+  if (release_req->object_locks().empty()) {
+    if (auto max_deadline_ht = ptr->MaxAcquireDeadlineHt(txn_id, subtxn_id)) {
       release_req->set_max_acquire_deadline_ht(max_deadline_ht->ToUint64());
     }
   }

@@ -100,9 +100,8 @@ class TSLocalLockManager {
   void TrackDeadlineForGlobalAcquire(
       const TransactionId& txn_id, const SubTransactionId& subtxn_id,
       CoarseTimePoint apply_after_ht);
-  // The latest deadline across the global acquires tracked for the transaction, as a hybrid time.
-  // Unset if none are tracked.
-  std::optional<HybridTime> MaxAcquireDeadlineHtForTxn(const TransactionId& txn_id);
+  std::optional<HybridTime> MaxAcquireDeadlineHt(
+      TransactionId txn_id, std::optional<SubTransactionId> subtxn_id);
   void ScheduleReleaseForLostMessages(
       yb::client::YBClient& client, std::weak_ptr<TSLocalLockManager> lock_manager_weak,
       const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
@@ -158,9 +157,7 @@ void AcquireObjectLockLocallyWithRetries(
     CoarseTimePoint deadline, StdStatusCallback&& lock_cb,
     std::function<Status(CoarseTimePoint)> check_txn_running);
 
-// The hybrid time at the given deadline, given the hybrid time now, for comparing against the
-// hybrid times of acquire deadlines (ignore_after_hybrid_time). HybridTime::kMax for no deadline.
-HybridTime DeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline);
+HybridTime ObjectLockAcquireDeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline);
 
 }  // namespace tserver
 }  // namespace yb

@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <boost/functional/hash.hpp>
 
+#include "yb/common/hybrid_time.h"
 #include "yb/common/transaction.h"
 
 #include "yb/master/catalog_entity_info.pb.h"
@@ -87,7 +88,7 @@ class ObjectLockInfoManager {
       WaitForLockersMultipleGlobalResponsePB& resp,
       rpc::RpcContext rpc);
 
-  void ReleaseLocksForTxn(const TransactionId& txn_id);
+  void ReleaseLocksForTxn(TransactionId txn_id, HybridTime max_acquire_deadline_ht);
 
   Status RefreshYsqlLease(
       const RefreshYsqlLeaseRequestPB& req, RefreshYsqlLeaseResponsePB& resp, rpc::RpcContext& rpc,
